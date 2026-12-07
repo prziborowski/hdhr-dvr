@@ -101,6 +101,8 @@ func main() {
 
 	app.loadGuideFromDB()
 
+	app.backfillHasFile()
+
 	app.loadRecordings()
 	app.cleanupOldRecordings()
 
@@ -422,14 +424,17 @@ func (a *App) getRecordingFile(w http.ResponseWriter, r *http.Request) {
 
 	var recording types.Recording
 	var channelName string
+	var hasFile int
 	err = a.dbQueryRowContext(ctx, `
         SELECT r.id, r.channel_id, r.date, r.start_time, r.duration, r.status, r.title,
+               r.has_file,
                c.guide_name
          FROM recordings r
          LEFT JOIN channels c ON r.channel_id = c.guide_number
          WHERE r.id = ?
      `, id).Scan(&recording.ID, &recording.ChannelID, &recording.Date,
-		&recording.StartTime, &recording.Duration, &recording.Status, &recording.Title, &channelName)
+		&recording.StartTime, &recording.Duration, &recording.Status, &recording.Title,
+		&hasFile, &channelName)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -440,8 +445,8 @@ func (a *App) getRecordingFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if recording.Status != "completed" {
-		http.Error(w, "Recording not completed", http.StatusForbidden)
+	if hasFile != 1 {
+		http.Error(w, "Recording file not available", http.StatusForbidden)
 		return
 	}
 
@@ -449,6 +454,11 @@ func (a *App) getRecordingFile(w http.ResponseWriter, r *http.Request) {
 	// Build the file path with .mp4 extension to match what's actually on disk.
 	originalPath := filepath.Join(a.config.StorageDir, recording.GetFilePath())
 	outputFile := strings.TrimSuffix(originalPath, filepath.Ext(originalPath)) + ".mp4"
+
+	if _, err := a.commander.Stat(outputFile); err != nil {
+		http.Error(w, "Recording file not found on disk", http.StatusNotFound)
+		return
+	}
 
 	// Serve the file using http.ServeContent which handles Range requests,
 	// Content-Type detection, and Content-Length automatically.
@@ -543,6 +553,7 @@ func (a *App) createTables() {
             status TEXT DEFAULT 'pending',
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             file_size INTEGER DEFAULT 0,
+            has_file INTEGER DEFAULT 0,
             FOREIGN KEY(channel_id) REFERENCES channels(guide_number)
          );
         CREATE INDEX IF NOT EXISTS idx_recordings_channel ON recordings(channel_id);
@@ -577,6 +588,97 @@ func (a *App) createTables() {
      `)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	a.migrateHasFileColumn()
+}
+
+// migrateHasFileColumn adds the has_file column to the recordings table for
+// databases created before the column existed. It is idempotent.
+func (a *App) migrateHasFileColumn() {
+	rows, err := a.dbQueryContext(context.Background(), "PRAGMA table_info(recordings)")
+	if err != nil {
+		log.Printf("Error checking recordings schema: %v", err)
+		return
+	}
+	defer rows.Close() //nolint: errcheck
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			typ       string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &pk); err != nil {
+			log.Printf("Error scanning recordings schema: %v", err)
+			return
+		}
+		if name == "has_file" {
+			return
+		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("Error iterating recordings schema: %v", err)
+		return
+	}
+
+	if _, err := a.dbExecContext(context.Background(), "ALTER TABLE recordings ADD COLUMN has_file INTEGER DEFAULT 0"); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column") {
+			log.Printf("Error adding has_file column: %v", err)
+		}
+	}
+}
+
+// backfillHasFile sets has_file=1 for every recording whose .mp4 exists on
+// disk. It follows the collection-then-update pattern to keep the cursor
+// closed before any writes (avoids "database is locked" on SQLite).
+func (a *App) backfillHasFile() {
+	type recRef struct {
+		id int
+		ts string
+	}
+
+	rows, err := a.dbQueryContext(context.Background(),
+		"SELECT id, date, start_time, title, channel_id FROM recordings")
+	if err != nil {
+		log.Printf("Error collecting recordings for has_file backfill: %v", err)
+		return
+	}
+
+	var refs []recRef
+	for rows.Next() {
+		var (
+			id        int
+			date      string
+			startTime string
+			title     *string
+			channelID string
+		)
+		if err := rows.Scan(&id, &date, &startTime, &title, &channelID); err != nil {
+			log.Printf("Error scanning recording for has_file backfill: %v", err)
+			continue
+		}
+		r := types.Recording{ID: id, Date: date, StartTime: startTime, Title: title, ChannelID: channelID}
+		refs = append(refs, recRef{id: id, ts: filepath.Join(a.config.StorageDir, r.GetFilePath())})
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("Error iterating recordings for has_file backfill: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		log.Printf("Error closing recordings cursor for has_file backfill: %v", err)
+	}
+
+	for _, ref := range refs {
+		mp4Path := strings.TrimSuffix(ref.ts, filepath.Ext(ref.ts)) + ".mp4"
+		if _, err := a.commander.Stat(mp4Path); err != nil {
+			continue
+		}
+		if _, err := a.dbExecContext(context.Background(), "UPDATE recordings SET has_file = 1 WHERE id = ?", ref.id); err != nil {
+			log.Printf("Error backfilling has_file for recording %d: %v", ref.id, err)
+		}
 	}
 }
 
@@ -1283,6 +1385,7 @@ type GetRecordingsRec struct {
 	Status      string  `json:"status"`
 	Title       *string `json:"title,omitempty"`
 	FileSize    int     `json:"file_size"`
+	HasFile     int     `json:"has_file"`
 	GuideNumber string  `json:"guide_number"`
 	GuideName   string  `json:"guide_name"`
 }
@@ -1291,11 +1394,12 @@ func (a *App) getRecordings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rows, err := a.dbQueryContext(ctx, `
          SELECT r.id, r.channel_id, r.date, r.start_time, r.duration, r.status, r.title, r.file_size,
+                r.has_file,
                 c.guide_number, c.guide_name
          FROM recordings r
          LEFT JOIN channels c ON r.channel_id = c.guide_number
-	   ORDER BY r.date, r.start_time
-      `)
+ 	   ORDER BY r.date, r.start_time
+       `)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1307,7 +1411,7 @@ func (a *App) getRecordings(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var r GetRecordingsRec
 		if err := rows.Scan(&r.ID, &r.ChannelID, &r.Date, &r.StartTime, &r.Duration, &r.Status,
-			&r.Title, &r.FileSize, &r.GuideNumber, &r.GuideName); err != nil {
+			&r.Title, &r.FileSize, &r.HasFile, &r.GuideNumber, &r.GuideName); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -1323,7 +1427,9 @@ func (a *App) getRecordings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// convertRecordingHandler converts a completed recording's .ts file to .mp4.
+// convertRecordingHandler converts a recording's .ts file to .mp4. Recordings
+// that are still being recorded (ffmpeg may be writing the .ts) are rejected;
+// everything else — including failed recordings with a partial .ts — converts.
 // The conversion is synchronous: ffmpeg runs before the response is written, so
 // callers use a long HTTP timeout.
 func (a *App) convertRecordingHandler(w http.ResponseWriter, r *http.Request) {
@@ -1364,11 +1470,11 @@ func (a *App) convertRecordingHandler(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(payload)
 	}
 
-	if recording.Status != "completed" {
+	if recording.Status == "recording" {
 		writeJSON(http.StatusConflict, map[string]interface{}{
 			"id":        id,
 			"converted": false,
-			"reason":    "not_completed",
+			"reason":    "still_recording",
 		})
 		return
 	}
@@ -1603,9 +1709,9 @@ func (a *App) deleteKeyword(w http.ResponseWriter, r *http.Request) {
 // Helper functions (ffmpeg, discovery, etc.)
 // ---------------------------------------------------------------------------
 
-// convertRecordingFile converts a completed recording's .ts file to .mp4,
-// removes the original .ts, and records the new .mp4 size in the database.
-// It is a no-op when the .ts is already gone.
+// convertRecordingFile converts a recording's .ts file to .mp4, removes the
+// original .ts, and records the new .mp4 size and has_file flag in the
+// database. It is a no-op when the .ts is already gone.
 func (a *App) convertRecordingFile(r types.Recording) error {
 	tsPath := filepath.Join(a.config.StorageDir, r.GetFilePath())
 
@@ -1631,7 +1737,7 @@ func (a *App) convertRecordingFile(r types.Recording) error {
 		return err
 	}
 	size := info.Size()
-	if _, err := a.dbExecContext(context.Background(), "UPDATE recordings SET file_size = ? WHERE id = ?", size, r.ID); err != nil {
+	if _, err := a.dbExecContext(context.Background(), "UPDATE recordings SET file_size = ?, has_file = 1 WHERE id = ?", size, r.ID); err != nil {
 		return err
 	}
 	return nil

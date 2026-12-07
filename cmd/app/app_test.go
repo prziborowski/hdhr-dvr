@@ -481,11 +481,15 @@ func TestConvertRecordingHandler(t *testing.T) {
 	}
 
 	var size int
-	if err := db.QueryRow("SELECT file_size FROM recordings WHERE id = 7").Scan(&size); err != nil {
+	var hasFile int
+	if err := db.QueryRow("SELECT file_size, has_file FROM recordings WHERE id = 7").Scan(&size, &hasFile); err != nil {
 		t.Fatal(err)
 	}
 	if size != 67890 {
 		t.Errorf("expected persisted file_size 67890, got %d", size)
+	}
+	if hasFile != 1 {
+		t.Errorf("expected has_file=1 after conversion, got %d", hasFile)
 	}
 
 	if len(removed) != 1 || removed[0] != tsPath {
@@ -493,7 +497,7 @@ func TestConvertRecordingHandler(t *testing.T) {
 	}
 }
 
-func TestConvertRecordingHandlerNotCompleted(t *testing.T) {
+func TestConvertRecordingHandlerStillRecording(t *testing.T) {
 	app, db := setupTestApp(t)
 	defer db.Close() //nolint: errcheck
 
@@ -512,6 +516,263 @@ func TestConvertRecordingHandlerNotCompleted(t *testing.T) {
 
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("got code %d, want %d; body: %s", rr.Code, http.StatusConflict, rr.Body.String())
+	}
+
+	var resp struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Reason != "still_recording" {
+		t.Errorf("expected reason still_recording, got %q", resp.Reason)
+	}
+}
+
+func TestConvertRecordingHandlerFailedWithTs(t *testing.T) {
+	app, db := setupTestApp(t)
+	defer db.Close() //nolint: errcheck
+
+	// A failed recording whose partial .ts is still on disk.
+	_, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		9, "101", "2026-07-15", "20:00", 60, "failed", "Partial")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tsPath := "/tmp/dvr_test/2026-07-15-20:00-Partial.ts"
+	mp4Path := "/tmp/dvr_test/2026-07-15-20:00-Partial.mp4"
+
+	files := map[string]int64{tsPath: 4321}
+	var removed []string
+
+	commander := app.commander.(*MockCommander)
+	commander.RunCommandFunc = func(name string, args ...string) error {
+		files[mp4Path] = 54321
+		delete(files, tsPath)
+		return nil
+	}
+	commander.StatFunc = func(path string) (os.FileInfo, error) {
+		if size, ok := files[path]; ok {
+			return &fakeFileInfo{name: path, size: size}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	commander.RemoveFunc = func(path string) error {
+		removed = append(removed, path)
+		delete(files, path)
+		return nil
+	}
+
+	r := mux.NewRouter()
+	r.HandleFunc("/api/recordings/{id}/convert", app.convertRecordingHandler).Methods("POST")
+
+	req := httptest.NewRequest("POST", "/api/recordings/9/convert", nil)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("got code %d, want %d; body: %s", rr.Code, http.StatusOK, rr.Body.String())
+	}
+
+	var resp struct {
+		ID        int   `json:"id"`
+		Converted bool  `json:"converted"`
+		FileSize  int64 `json:"file_size"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Converted || resp.ID != 9 || resp.FileSize != 54321 {
+		t.Errorf("unexpected response: %+v", resp)
+	}
+
+	var status string
+	var size, hasFile int
+	if err := db.QueryRow("SELECT status, file_size, has_file FROM recordings WHERE id = 9").Scan(&status, &size, &hasFile); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" {
+		t.Errorf("expected status to stay failed, got %q", status)
+	}
+	if size != 54321 {
+		t.Errorf("expected persisted file_size 54321, got %d", size)
+	}
+	if hasFile != 1 {
+		t.Errorf("expected has_file=1 after conversion, got %d", hasFile)
+	}
+
+	if len(removed) != 1 || removed[0] != tsPath {
+		t.Errorf("expected .ts to be removed, got %v", removed)
+	}
+}
+
+func TestConvertRecordingHandlerNoTsFile(t *testing.T) {
+	app, db := setupTestApp(t)
+	defer db.Close() //nolint: errcheck
+
+	_, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		10, "101", "2026-07-16", "21:00", 60, "failed", "Gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No files exist on disk at all.
+	commander := app.commander.(*MockCommander)
+	commander.StatFunc = func(path string) (os.FileInfo, error) {
+		return nil, os.ErrNotExist
+	}
+
+	r := mux.NewRouter()
+	r.HandleFunc("/api/recordings/{id}/convert", app.convertRecordingHandler).Methods("POST")
+
+	req := httptest.NewRequest("POST", "/api/recordings/10/convert", nil)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("got code %d, want %d; body: %s", rr.Code, http.StatusConflict, rr.Body.String())
+	}
+
+	var resp struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Reason != "no_ts_file" {
+		t.Errorf("expected reason no_ts_file, got %q", resp.Reason)
+	}
+}
+
+func TestGetRecordingFile(t *testing.T) {
+	app, db := setupTestApp(t)
+	defer db.Close() //nolint: errcheck
+
+	commander := app.commander.(*MockCommander)
+	files := make(map[string]int64)
+	commander.StatFunc = func(path string) (os.FileInfo, error) {
+		if size, ok := files[path]; ok {
+			return &fakeFileInfo{name: path, size: size}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+
+	// Channel referenced by the recordings (LEFT JOIN provides guide_name).
+	if _, err := db.Exec("INSERT INTO channels (guide_number, guide_name, url, enabled) VALUES (?, ?, ?, ?)", "101", "Test Channel", "http://test", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recording 11: has_file=1 and .mp4 exists on disk. The real mp4 file is
+	// created on disk because http.ServeFile checks the actual filesystem.
+	if _, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title, has_file) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		11, "101", "2026-07-17", "22:00", 60, "completed", "Watchable", 1); err != nil {
+		t.Fatal(err)
+	}
+	files["/tmp/dvr_test/2026-07-17-22:00-Watchable.mp4"] = 100
+	if err := os.MkdirAll("/tmp/dvr_test", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mp4File, err := os.Create("/tmp/dvr_test/2026-07-17-22:00-Watchable.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mp4File.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove("/tmp/dvr_test/2026-07-17-22:00-Watchable.mp4") })
+
+	// Recording 12: has_file=1 but .mp4 missing on disk.
+	if _, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title, has_file) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		12, "101", "2026-07-18", "22:00", 60, "failed", "Missing", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recording 13: has_file=0 (only .ts on disk).
+	if _, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title, has_file) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		13, "101", "2026-07-19", "22:00", 60, "failed", "Unconverted", 0); err != nil {
+		t.Fatal(err)
+	}
+	files["/tmp/dvr_test/2026-07-19-22:00-Unconverted.ts"] = 200
+
+	r := mux.NewRouter()
+	r.HandleFunc("/api/recordings/{id}/file", app.getRecordingFile).Methods("GET", "HEAD")
+
+	tests := []struct {
+		name         string
+		id           string
+		expectedCode int
+	}{
+		{"HasFile and mp4 exists", "11", http.StatusOK},
+		{"HasFile but mp4 missing", "12", http.StatusNotFound},
+		{"No file flag", "13", http.StatusForbidden},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/api/recordings/"+tt.id+"/file", nil)
+			rr := httptest.NewRecorder()
+			r.ServeHTTP(rr, req)
+
+			if rr.Code != tt.expectedCode {
+				t.Errorf("got code %d, want %d; body: %s", rr.Code, tt.expectedCode, rr.Body.String())
+			}
+		})
+	}
+}
+
+func TestMigrateHasFileColumn(t *testing.T) {
+	app, db := setupTestApp(t)
+	defer db.Close() //nolint: errcheck
+
+	// Verify the column exists after createTables (migration is idempotent).
+	app.migrateHasFileColumn()
+
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('recordings') WHERE name = 'has_file'").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Errorf("expected has_file column to exist, found %d matches", count)
+	}
+}
+
+func TestBackfillHasFile(t *testing.T) {
+	app, db := setupTestApp(t)
+	defer db.Close() //nolint: errcheck
+
+	if _, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		14, "101", "2026-07-20", "23:00", 60, "failed", "Partial"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		15, "101", "2026-07-21", "23:00", 60, "completed", "Converted"); err != nil {
+		t.Fatal(err)
+	}
+
+	commander := app.commander.(*MockCommander)
+	files := map[string]int64{"/tmp/dvr_test/2026-07-21-23:00-Converted.mp4": 999}
+	commander.StatFunc = func(path string) (os.FileInfo, error) {
+		if size, ok := files[path]; ok {
+			return &fakeFileInfo{name: path, size: size}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+
+	app.backfillHasFile()
+
+	var hasFile14, hasFile15 int
+	if err := db.QueryRow("SELECT has_file FROM recordings WHERE id = 14").Scan(&hasFile14); err != nil {
+		t.Fatal(err)
+	}
+	if hasFile14 != 0 {
+		t.Errorf("expected recording 14 has_file=0, got %d", hasFile14)
+	}
+	if err := db.QueryRow("SELECT has_file FROM recordings WHERE id = 15").Scan(&hasFile15); err != nil {
+		t.Fatal(err)
+	}
+	if hasFile15 != 1 {
+		t.Errorf("expected recording 15 has_file=1, got %d", hasFile15)
 	}
 }
 

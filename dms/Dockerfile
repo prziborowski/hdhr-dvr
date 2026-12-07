@@ -3,7 +3,11 @@
 # ---- build ----
 FROM golang:1.27.1 AS build
 ARG DMS_REF=latest
-RUN CGO_ENABLED=0 go install -trimpath github.com/anacrolix/dms@${DMS_REF}
+
+WORKDIR /src
+RUN git clone --depth 1 https://github.com/anacrolix/dms.git . \
+    && sed -i 's/"udp6"/"udp4"/g; s/"udp"/"udp4"/g' ssdp/*.go \
+    && CGO_ENABLED=0 go install .
 
 # ---- runtime ----
 FROM alpine:3.21
@@ -13,7 +17,7 @@ RUN apk add --no-cache ffmpeg ffmpegthumbnailer mailcap
 ENV GOPATH=/go
 ENV PATH=$PATH:/go/bin
 
-COPY --from=build /go/bin/dms /go/bin/dms
+COPY --from=build /go/bin/dms /usr/local/bin/dms
 
 # Bake in the config (placeholder now, populated later / overridable via bind mount).
 COPY dms.json /dms/dms.json
@@ -25,5 +29,5 @@ VOLUME /record
 # 4338 = HTTP/DLNA control; 1900/udp = SSDP/UPnP discovery.
 EXPOSE 4338 1900/udp
 
-# Shell form so $GOPATH expands; exec so SIGTERM is delivered to dms.
-ENTRYPOINT ["/bin/sh", "-c", "exec $GOPATH/bin/dms --config dms.json"]
+ENTRYPOINT ["dms"]
+CMD ["--config", "dms.json"]

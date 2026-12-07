@@ -47,10 +47,6 @@ func main() {
 	var failedIDs []int
 
 	for _, rec := range recordings {
-		if rec.Status != "completed" {
-			continue
-		}
-
 		res, err := convertRecording(client, apiBaseURL, rec.ID)
 		if err != nil {
 			failed++
@@ -102,8 +98,8 @@ func convertRecording(client *http.Client, baseURL string, id int) (*convertResp
 	defer resp.Body.Close() //nolint: errcheck
 
 	if resp.StatusCode == http.StatusConflict {
-		// A 409 means the recording is not convertible right now (not completed
-		// or no .ts on disk). This is a benign no-op, not a failure.
+		// A 409 means the recording is not convertible right now (still being
+		// recorded or no .ts on disk). This is a benign no-op, not a failure.
 		var res convertResponse
 		_ = json.NewDecoder(resp.Body).Decode(&res)
 		if res.Reason == "" {
