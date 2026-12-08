@@ -749,9 +749,22 @@ func TestBackfillHasFile(t *testing.T) {
 		15, "101", "2026-07-21", "23:00", 60, "completed", "Converted"); err != nil {
 		t.Fatal(err)
 	}
+	// Recording with an existing file_size but has_file=0 (size must be kept).
+	if _, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title, file_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		16, "101", "2026-07-22", "23:00", 60, "completed", "Sized", 4242); err != nil {
+		t.Fatal(err)
+	}
+	// Recording with has_file=1 already (must not be re-processed).
+	if _, err := db.Exec("INSERT INTO recordings (id, channel_id, date, start_time, duration, status, title, has_file) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		17, "101", "2026-07-23", "23:00", 60, "completed", "Flagged", 1); err != nil {
+		t.Fatal(err)
+	}
 
 	commander := app.commander.(*MockCommander)
-	files := map[string]int64{"/tmp/dvr_test/2026-07-21-23:00-Converted.mp4": 999}
+	files := map[string]int64{
+		"/tmp/dvr_test/2026-07-21-23:00-Converted.mp4": 999,
+		"/tmp/dvr_test/2026-07-22-23:00-Sized.mp4":     777,
+	}
 	commander.StatFunc = func(path string) (os.FileInfo, error) {
 		if size, ok := files[path]; ok {
 			return &fakeFileInfo{name: path, size: size}, nil
@@ -773,6 +786,26 @@ func TestBackfillHasFile(t *testing.T) {
 	}
 	if hasFile15 != 1 {
 		t.Errorf("expected recording 15 has_file=1, got %d", hasFile15)
+	}
+	var size15 int
+	if err := db.QueryRow("SELECT file_size FROM recordings WHERE id = 15").Scan(&size15); err != nil {
+		t.Fatal(err)
+	}
+	if size15 != 999 {
+		t.Errorf("expected recording 15 file_size=999, got %d", size15)
+	}
+	var (
+		hasFile16 int
+		size16    int
+	)
+	if err := db.QueryRow("SELECT has_file, file_size FROM recordings WHERE id = 16").Scan(&hasFile16, &size16); err != nil {
+		t.Fatal(err)
+	}
+	if hasFile16 != 1 {
+		t.Errorf("expected recording 16 has_file=1, got %d", hasFile16)
+	}
+	if size16 != 4242 {
+		t.Errorf("expected recording 16 file_size kept at 4242, got %d", size16)
 	}
 }
 

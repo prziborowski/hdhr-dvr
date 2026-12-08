@@ -633,16 +633,19 @@ func (a *App) migrateHasFileColumn() {
 }
 
 // backfillHasFile sets has_file=1 for every recording whose .mp4 exists on
-// disk. It follows the collection-then-update pattern to keep the cursor
-// closed before any writes (avoids "database is locked" on SQLite).
+// disk and fills in a missing file_size from disk. It only considers rows with
+// has_file=0, so it never clears an existing flag. It follows the
+// collection-then-update pattern to keep the cursor closed before any writes
+// (avoids "database is locked" on SQLite).
 func (a *App) backfillHasFile() {
 	type recRef struct {
-		id int
-		ts string
+		id       int
+		mp4      string
+		fileSize int
 	}
 
 	rows, err := a.dbQueryContext(context.Background(),
-		"SELECT id, date, start_time, title, channel_id FROM recordings")
+		"SELECT id, date, start_time, title, channel_id, file_size FROM recordings WHERE has_file = 0")
 	if err != nil {
 		log.Printf("Error collecting recordings for has_file backfill: %v", err)
 		return
@@ -656,13 +659,16 @@ func (a *App) backfillHasFile() {
 			startTime string
 			title     *string
 			channelID string
+			fileSize  int
 		)
-		if err := rows.Scan(&id, &date, &startTime, &title, &channelID); err != nil {
+		if err := rows.Scan(&id, &date, &startTime, &title, &channelID, &fileSize); err != nil {
 			log.Printf("Error scanning recording for has_file backfill: %v", err)
 			continue
 		}
 		r := types.Recording{ID: id, Date: date, StartTime: startTime, Title: title, ChannelID: channelID}
-		refs = append(refs, recRef{id: id, ts: filepath.Join(a.config.StorageDir, r.GetFilePath())})
+		tsPath := filepath.Join(a.config.StorageDir, r.GetFilePath())
+		mp4Path := strings.TrimSuffix(tsPath, filepath.Ext(tsPath)) + ".mp4"
+		refs = append(refs, recRef{id: id, mp4: mp4Path, fileSize: fileSize})
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("Error iterating recordings for has_file backfill: %v", err)
@@ -672,11 +678,19 @@ func (a *App) backfillHasFile() {
 	}
 
 	for _, ref := range refs {
-		mp4Path := strings.TrimSuffix(ref.ts, filepath.Ext(ref.ts)) + ".mp4"
-		if _, err := a.commander.Stat(mp4Path); err != nil {
+		info, err := a.commander.Stat(ref.mp4)
+		if err != nil {
 			continue
 		}
-		if _, err := a.dbExecContext(context.Background(), "UPDATE recordings SET has_file = 1 WHERE id = ?", ref.id); err != nil {
+		if ref.fileSize > 0 {
+			// Stored size is authoritative; only fix the flag.
+			if _, err := a.dbExecContext(context.Background(), "UPDATE recordings SET has_file = 1 WHERE id = ?", ref.id); err != nil {
+				log.Printf("Error backfilling has_file for recording %d: %v", ref.id, err)
+			}
+			continue
+		}
+		if _, err := a.dbExecContext(context.Background(),
+			"UPDATE recordings SET has_file = 1, file_size = ? WHERE id = ?", info.Size(), ref.id); err != nil {
 			log.Printf("Error backfilling has_file for recording %d: %v", ref.id, err)
 		}
 	}
